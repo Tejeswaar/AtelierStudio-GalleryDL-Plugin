@@ -4,6 +4,9 @@ Imports a whole gallery from one link: Pixiv, DeviantArt, ArtStation,
 Twitter/X, Reddit, Tumblr, the booru family, manga readers — 150+ sites,
 via [gallery-dl](https://github.com/mikf/gallery-dl).
 
+A YouTube playlist, or another video site's, works too: a link gallery-dl
+cannot read is handed to yt-dlp, one MP4 per video where the site has it.
+
 Atelier Studio's built-in **URL Import** stays the tool for a single
 video. This is the one for "give me all 240 images in that feed".
 

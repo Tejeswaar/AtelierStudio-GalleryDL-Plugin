@@ -35,14 +35,80 @@ from pathlib import Path
 
 VERSION = "1.32.9"          # the version this adapter was written for
 
-# Message.Url — a downloadable item. Numeric because gallery_dl.message
-# is itself internal; the value has been 3 for the life of the project.
+# Message.Url — a downloadable item — and Message.Queue, a link to another
+# gallery. Numeric because gallery_dl.message is itself internal; the
+# values have not moved for the life of the project.
 _MSG_URL = 3
+_MSG_QUEUE = 6
+
+#: gallery-dl's own prefix for "hand this link to yt-dlp"
+_YTDL = "ytdl:"
 
 
 def installed_version() -> str:
     from gallery_dl import version
     return version.__version__
+
+
+def resolve(url: str) -> str:
+    """The link as gallery-dl must be given it.
+
+    gallery-dl reads galleries and has no reader for YouTube, Vimeo and
+    the other video sites: their links raised NoExtractorError, a bare
+    traceback. It will hand a link to yt-dlp, but only when the link says
+    so ("ytdl:…"), so one that gallery-dl cannot read and yt-dlp can is
+    prefixed here. Neither: a ValueError with the sentence to show."""
+    from gallery_dl import extractor
+
+    if url.startswith(_YTDL) or extractor.find(url) is not None:
+        return url
+    try:
+        from yt_dlp.extractor import gen_extractor_classes
+    except ImportError:
+        gen_extractor_classes = tuple
+    for reader in gen_extractor_classes():
+        if reader.ie_key() != "Generic" and reader.suitable(url):
+            return _YTDL + url
+    raise ValueError(
+        "That link is not from a site this can read. Check that it is the "
+        "gallery's or playlist's own page.")
+
+
+def is_video_site(url: str) -> bool:
+    """Whether `resolve` sent this link to yt-dlp."""
+    return url.startswith(_YTDL)
+
+
+def read_carousel_videos() -> None:
+    """Make a Pinterest carousel give its videos.
+
+    gallery-dl 1.32.9 takes every carousel slide's PICTURE, which for a
+    video slide is only its cover: a pin of 14 videos came back as 14
+    JPGs (measured 2026-12-13). A slide with a video is read here the way
+    gallery-dl reads a video pin. Leaves gallery-dl alone if an upgrade
+    moved what this relies on."""
+    from gallery_dl.extractor import pinterest
+
+    base = pinterest.PinterestExtractor
+    theirs = getattr(base, "_extract_carousel", None)
+    if (theirs is None or not hasattr(base, "_extract_video")
+            or getattr(theirs, "reads_videos", False)):
+        return
+
+    def _extract_carousel(self, pin, carousel_data):
+        files = []
+        for slot in carousel_data["carousel_slots"]:
+            listed = (slot.get("videos") or {}).get("video_list")
+            if listed and self.videos:
+                media = self._extract_video(slot["videos"])
+                media["media_id"] = slot.get("id") or ""
+                files.append(media)
+            else:
+                files += theirs(self, pin, {"carousel_slots": [slot]})
+        return files
+
+    _extract_carousel.reads_videos = True
+    base._extract_carousel = _extract_carousel
 
 
 def folder_name(url: str) -> str:
@@ -52,6 +118,7 @@ def folder_name(url: str) -> str:
     """
     # scheme first, THEN trailing slashes — the other order turns a bare
     # "https://" into a folder literally named "https"
+    url = url.strip().removeprefix(_YTDL)
     stripped = re.sub(r"^https?://(www\.)?", "", url.strip()).rstrip("/")
     safe = re.sub(r'[<>:"/\\|?*]+', "_", stripped)
     safe = re.sub(r"_{2,}", "_", safe).strip("._ ")
@@ -84,13 +151,17 @@ def ytdl_options(ffmpeg_dir: str = "", thumbnails: str = "") -> dict:
 
 def configure(dest: Path, *, limit: int = 0, include_video: bool = True,
               browser_cookies: str = "", ffmpeg_dir: str = "",
-              thumbnails: str = "") -> None:
+              thumbnails: str = "", video_site: dict | None = None
+              ) -> None:
     """Point gallery-dl at our folder and our settings, not the user's.
 
     gallery-dl normally reads ~/gallery-dl.conf. We load it (a power
     user may have site credentials in there) and then override the
     things that are ours to decide: where files go, and that nothing
     is written to a terminal we do not have.
+
+    `video_site`: yt-dlp options for a link handed to it whole (a YouTube
+    playlist) — the JavaScript runtime YouTube's links need.
     """
     from gallery_dl import config
 
@@ -119,7 +190,15 @@ def configure(dest: Path, *, limit: int = 0, include_video: bool = True,
             # EXTRACTOR's options and never reads the downloader's —
             # measured: ffmpeg "not installed" with only one set.
             config.set(("downloader", "ytdl"), "raw-options", raw)
-            config.set(("extractor", "ytdl"), "raw-options", raw)
+        config.set(("extractor", "ytdl"), "raw-options", {
+            **raw,
+            # the largest picture still wins; among equals an MP4, since
+            # editors refuse the MKV and WebM YouTube would otherwise give
+            "format_sort": ["res", "fps", "ext:mp4:m4a"],
+            # one private video in a playlist must not stop the rest
+            "ignoreerrors": True,
+            **(video_site or {})})
+        read_carousel_videos()
     else:
         config.set(("extractor",), "videos", False)
 
@@ -131,21 +210,62 @@ def configure(dest: Path, *, limit: int = 0, include_video: bool = True,
         config.set(("extractor",), "cookies", [browser_cookies])
 
 
-def count_items(url: str) -> int | None:
+def count_items(url: str, limit: int = 0) -> int | None:
     """How many files this URL yields, without downloading any of them.
 
     Returns None if the gallery could not be enumerated (private, gone,
     or an extractor that will not simulate) — the caller then shows an
     honest indeterminate status instead of a made-up total.
+
+    A link that only POINTS at one gallery (pin.it/…, a share link) is
+    followed: counted as it stood it held 0 files, and a pin of 14 was
+    refused as "nothing to download". A link that points at MANY (a
+    person's boards) would have to be read whole to be counted, so its
+    total is unknown, never 0.
     """
+    if is_video_site(url):
+        return _count_videos(url, limit)
     from gallery_dl import job
 
     try:
-        probe = job.DataJob(url, file=io.StringIO())
-        probe.run()
-        if probe.exception is not None:
-            return None
-        return sum(1 for entry in probe.data if entry[0] == _MSG_URL)
+        for _ in range(4):                  # a pointer to a pointer, at most
+            probe = job.DataJob(url, file=io.StringIO())
+            probe.run()
+            if probe.exception is not None:
+                return None
+            files = sum(1 for entry in probe.data if entry[0] == _MSG_URL)
+            onward = [entry[1] for entry in probe.data
+                      if entry[0] == _MSG_QUEUE]
+            if not onward:
+                return files
+            if files or len(onward) > 1:
+                return None
+            url = onward[0]
+        return None
+    except Exception:
+        return None
+
+
+def _count_videos(url: str, limit: int = 0) -> int | None:
+    """A playlist's length from its LIST, one page rather than a page per
+    video: opening each of 100 YouTube videos to count them would take
+    ten minutes. Private and deleted ones are listed but never arrive."""
+    from yt_dlp import YoutubeDL
+
+    try:
+        with YoutubeDL({"extract_flat": "in_playlist", "quiet": True,
+                        "no_warnings": True, "skip_download": True,
+                        "playlistend": limit or None}) as ydl:
+            info = ydl.extract_info(url.removeprefix(_YTDL), download=False)
+        if "entries" not in info:
+            return 1
+        entries = [e for e in info["entries"] if e]
+        if any(e.get("_type") == "playlist"
+               or str(e.get("ie_key") or "").endswith("Tab")
+               for e in entries):
+            return None         # a channel's tabs: lists inside the list
+        return sum(1 for e in entries if e.get("title") not in (
+            "[Private video]", "[Deleted video]"))
     except Exception:
         return None
 

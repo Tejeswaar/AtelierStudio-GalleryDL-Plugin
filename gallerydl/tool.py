@@ -41,7 +41,7 @@ class BatchUrlImportTool(BaseTool):
     name = "Batch URL Importer"
     description = ("Paste one gallery link and import the whole set — "
                    "Pixiv, DeviantArt, ArtStation, Twitter/X, Reddit, "
-                   "Tumblr and 150+ more. Counts the files before it "
+                   "Tumblr, YouTube playlists and 150+ more. Counts the files before it "
                    "starts, so you know what you asked for. For a single "
                    "video, URL Import is the faster path.")
     input_types = ("url",)
@@ -110,7 +110,7 @@ class BatchUrlImportTool(BaseTool):
         except ImportError:  # loaded outside the package (tests, tooling)
             import gdl  # type: ignore
 
-        url = input_path.strip()
+        url = gdl.resolve(input_path.strip())
         limit = int(params.get("limit", 0) or 0)
         browser = params.get("browser_cookies", "none")
 
@@ -134,7 +134,11 @@ class BatchUrlImportTool(BaseTool):
                       include_video=bool(params.get("include_video", True)),
                       browser_cookies="" if browser == "none" else browser,
                       ffmpeg_dir=ffmpeg_dir,
-                      thumbnails=thumbs)
+                      thumbnails=thumbs,
+                      video_site=_for_youtube(ctx, url, gdl))
+        if gdl.is_video_site(url) and not params.get("include_video", True):
+            raise RuntimeError("that link holds only videos, and 'Include "
+                               "videos' is off.")
 
         # 1. count first, downloading nothing — this is why the bar is
         #    honest from the first file instead of sitting at 0%
@@ -143,7 +147,7 @@ class BatchUrlImportTool(BaseTool):
         # Reading the gallery meets the same refusals a single download
         # does, and failing here loses the whole batch rather than one
         # file — so it is the step most worth another go.
-        total = _with_retry(ctx, lambda: gdl.count_items(url),
+        total = _with_retry(ctx, lambda: gdl.count_items(url, limit),
                             what="read that gallery")
         if total == 0:
             raise RuntimeError(
@@ -168,7 +172,9 @@ class BatchUrlImportTool(BaseTool):
         import time
 
         reporter = _Progress(ctx, total)
-        passes, status = 3, None
+        # a video site opens every video again on each sweep, even those
+        # already here, so it gets one second chance rather than two
+        passes, status = 2 if gdl.is_video_site(url) else 3, None
         listener = _LastError()
         for attempt in range(1, passes + 1):
             with listener:
@@ -201,7 +207,9 @@ class BatchUrlImportTool(BaseTool):
             raise RuntimeError(
                 "nothing was downloaded (gallery-dl status "
                 f"{status}). The link may be private, removed, or need a "
-                "browser sign-in.")
+                "browser sign-in."
+                + (f" The site's reason: {listener.text[:200]}"
+                   if listener.text else ""))
 
         size = sum(p.stat().st_size for p in got)
         ctx.log(f"imported {len(got)} file{'s' if len(got) != 1 else ''} · "
@@ -224,6 +232,19 @@ class BatchUrlImportTool(BaseTool):
                     "will pick up only what is absent.")
         ctx.progress(1.0)
         return str(dest)
+
+
+def _for_youtube(ctx, url: str, gdl) -> dict:
+    """The JavaScript runtime YouTube's links need, the one URL Import
+    uses (the app's core/jsruntime). An app from before it existed has
+    none, and the link is still tried."""
+    if not gdl.is_video_site(url):
+        return {}
+    try:
+        from atelier.core import jsruntime
+    except ImportError:
+        return {}
+    return jsruntime.ytdlp_options(url.removeprefix("ytdl:"), ctx.log)
 
 
 def _thumbnails(dest: Path, fmt: str) -> set[Path]:
