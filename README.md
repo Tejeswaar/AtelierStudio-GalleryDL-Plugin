@@ -24,6 +24,9 @@ This plugin's own code links against gallery-dl and is therefore also
 
 Shop → Import → Batch URL Importer → Install. Nothing to configure.
 
+Only download media you own or have permission to use. You're responsible
+for what you download.
+
 ## Signing in to private galleries
 
 Some sites need a login. This plugin borrows the session from a browser

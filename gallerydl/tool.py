@@ -39,9 +39,8 @@ _BROWSERS = ("none", "firefox", "chrome", "edge", "brave", "vivaldi",
 class BatchUrlImportTool(BaseTool):
     id = "gallerydl"
     name = "Batch URL Importer"
-    description = ("Paste one gallery link and import the whole set — "
-                   "Pixiv, DeviantArt, ArtStation, Twitter/X, Reddit, "
-                   "Tumblr, YouTube playlists and 150+ more. Counts the files before it "
+    description = ("Paste one gallery link and import the whole set, "
+                   "from 150+ sites. Counts the files before it "
                    "starts, so you know what you asked for. For a single "
                    "video, URL Import is the faster path.")
     input_types = ("url",)
